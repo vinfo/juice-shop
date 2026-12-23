@@ -1,0 +1,68 @@
+trigger: none
+
+pr:
+  branches:
+    include:
+      - master
+
+pool:
+  vmImage: ubuntu-24.04
+
+jobs:
+- job: strix_whitebox
+  displayName: Pentest whitebox con Strix
+  timeoutInMinutes: 60
+  steps:
+  - checkout: self
+    fetchDepth: 0
+
+  - bash: |
+      set -euo pipefail
+      docker build -t juice-shop-pr .
+      docker run -d --name juice -p 3000:3000 juice-shop-pr
+      for i in $(seq 1 60); do
+        curl -fs http://localhost:3000 >/dev/null && exit 0
+        sleep 5
+      done
+      docker logs juice
+      exit 1
+    displayName: Construir y levantar el codigo del PR
+
+  - bash: |
+      set -euo pipefail
+      curl -sSL https://strix.ai/install | bash
+      export PATH="$HOME/.strix/bin:$HOME/.local/bin:$PATH"
+      strix --version
+      git fetch --no-tags origin "+refs/heads/$TARGET:refs/remotes/origin/$TARGET"
+
+      mkdir -p "$(Agent.TempDirectory)/strix"
+      cd "$(Agent.TempDirectory)/strix"
+      cat > instrucciones.md <<'EOF'
+      Prueba whitebox autorizada sobre una aplicacion de laboratorio.
+      Alcance: solo el codigo montado y la URL indicada.
+      Prioriza los cambios del pull request y valida cada hallazgo.
+      No hagas denegacion de servicio ni ataques a terceros.
+      EOF
+
+      APP_URL="http://$(hostname -I | awk '{print $1}'):3000"
+      strix -n \
+        -t "$(Build.SourcesDirectory)" -t "$APP_URL" \
+        --scan-mode quick \
+        --scope-mode diff --diff-base "origin/$TARGET" \
+        --instruction-file instrucciones.md \
+        --max-budget 3 --fail-on high
+    displayName: Ejecutar Strix
+    env:
+      STRIX_LLM: $(STRIX_LLM)
+      LLM_API_KEY: $(LLM_API_KEY)
+      TARGET: $(System.PullRequest.TargetBranchName)
+
+  - task: CopyFiles@2
+    condition: succeededOrFailed()
+    inputs:
+      SourceFolder: $(Agent.TempDirectory)/strix/strix_runs
+      TargetFolder: $(Build.ArtifactStagingDirectory)
+
+  - publish: $(Build.ArtifactStagingDirectory)
+    artifact: informe-strix
+    condition: succeededOrFailed()
