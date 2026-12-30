@@ -1,68 +1,92 @@
+
+# azure-pipelines-strix.yml
+
 trigger: none
 
 pr:
   branches:
     include:
       - master
+      - main
+
+variables:
+  - group: VG-STRIX-POC
+
+  - name: STRIX_LLM
+    value: 'openrouter/z-ai/glm-5.3'
+
+  - name: MAX_BUDGET_USD
+    value: '1.00'
+
+  - name: REPORT_DIR
+    value: '$(Build.ArtifactStagingDirectory)/strix-reports'
 
 pool:
-  vmImage: ubuntu-24.04
+  vmImage: ubuntu-latest
 
-jobs:
-- job: strix_whitebox
-  displayName: Pentest whitebox con Strix
-  timeoutInMinutes: 60
-  steps:
+steps:
   - checkout: self
-    fetchDepth: 0
+    clean: true
+    fetchDepth: 1
 
-  - bash: |
-      set -euo pipefail
-      docker build -t juice-shop-pr .
-      docker run -d --name juice -p 3000:3000 juice-shop-pr
-      for i in $(seq 1 60); do
-        curl -fs http://localhost:3000 >/dev/null && exit 0
-        sleep 5
-      done
-      docker logs juice
-      exit 1
-    displayName: Construir y levantar el codigo del PR
+  - task: Bash@3
+    displayName: 'Validar entorno'
+    inputs:
+      targetType: inline
+      script: |
+        set -e
+        python3 --version
+        docker --version
+        git rev-parse --short HEAD
 
-  - bash: |
-      set -euo pipefail
-      curl -sSL https://strix.ai/install | bash
-      export PATH="$HOME/.strix/bin:$HOME/.local/bin:$PATH"
-      strix --version
-      git fetch --no-tags origin "+refs/heads/$TARGET:refs/remotes/origin/$TARGET"
+  - task: Bash@3
+    displayName: 'Preparar directorios'
+    inputs:
+      targetType: inline
+      script: |
+        set -e
+        mkdir -p "$(REPORT_DIR)"
+        mkdir -p "$(Agent.TempDirectory)/strix"
 
-      mkdir -p "$(Agent.TempDirectory)/strix"
-      cd "$(Agent.TempDirectory)/strix"
-      cat > instrucciones.md <<'EOF'
-      Prueba whitebox autorizada sobre una aplicacion de laboratorio.
-      Alcance: solo el codigo montado y la URL indicada.
-      Prioriza los cambios del pull request y valida cada hallazgo.
-      No hagas denegacion de servicio ni ataques a terceros.
-      EOF
+  - task: Bash@3
+    displayName: 'Instalar Strix'
+    inputs:
+      targetType: inline
+      script: |
+        set -e
+        python3 -m pip install --user pipx
+        export PATH="$HOME/.local/bin:$PATH"
+        pipx install strix
+        strix --help
 
-      APP_URL="http://$(hostname -I | awk '{print $1}'):3000"
-      strix -n \
-        -t "$(Build.SourcesDirectory)" -t "$APP_URL" \
-        --scan-mode quick \
-        --scope-mode diff --diff-base "origin/$TARGET" \
-        --instruction-file instrucciones.md \
-        --max-budget 3 --fail-on high
-    displayName: Ejecutar Strix
+  - task: Bash@3
+    displayName: 'Ejecutar Pentesting Whitebox'
     env:
       STRIX_LLM: $(STRIX_LLM)
-      LLM_API_KEY: $(LLM_API_KEY)
-      TARGET: $(System.PullRequest.TargetBranchName)
-
-  - task: CopyFiles@2
-    condition: succeededOrFailed()
+      LLM_API_KEY: $(OPENROUTER_API_KEY)
     inputs:
-      SourceFolder: $(Agent.TempDirectory)/strix/strix_runs
-      TargetFolder: $(Build.ArtifactStagingDirectory)
+      targetType: inline
+      script: |
+        set -euo pipefail
 
-  - publish: $(Build.ArtifactStagingDirectory)
-    artifact: informe-strix
-    condition: succeededOrFailed()
+        export PATH="$HOME/.local/bin:$PATH"
+
+        if [ -z "$LLM_API_KEY" ]; then
+          echo "OpenRouter API Key no configurada"
+          exit 1
+        fi
+
+        echo "Iniciando Strix sobre el código del PR"
+
+        cd "$(Build.SourcesDirectory)"
+
+        timeout 15m strix --target . \
+          2>&1 | tee "$(REPORT_DIR)/strix-execution.log"
+
+  - task: PublishPipelineArtifact@1
+    displayName: 'Publicar reportes Strix'
+    condition: always()
+    inputs:
+      targetPath: '$(REPORT_DIR)'
+      artifact: 'strix-whitebox-reports'
+      publishLocation: pipeline
